@@ -1,0 +1,20 @@
+{
+  "name": "aetheria",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "AETHERIA — Living Audio-Visual Canvas with Dual-World Optical Blending and Liquid Glass Controls",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.9"
+  }
+}

@@ -271,6 +271,10 @@ export class AmbientSynth {
 
     osc.connect(gain);
     gain.connect(this.voiceBus);
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+    };
     osc.start(time);
     osc.stop(time + 0.36);
   }
@@ -292,6 +296,11 @@ export class AmbientSynth {
     osc.connect(filter);
     filter.connect(gain);
     gain.connect(this.voiceBus);
+    osc.onended = () => {
+      osc.disconnect();
+      filter.disconnect();
+      gain.disconnect();
+    };
     osc.start(time);
     osc.stop(time + duration + 0.04);
   }
@@ -313,12 +322,21 @@ export class AmbientSynth {
     filter.connect(padGain);
     padGain.connect(this.voiceBus);
 
+    let remaining = chord.length;
     for (let i = 0; i < chord.length; i++) {
       const osc = this.ctx.createOscillator();
       osc.type = i % 2 === 0 ? 'triangle' : 'sine';
       osc.frequency.setValueAtTime(midiToHz(chord[i]), time);
       osc.detune.setValueAtTime((i - 2) * 5.5, time);
       osc.connect(filter);
+      osc.onended = () => {
+        osc.disconnect();
+        remaining--;
+        if (remaining <= 0) {
+          filter.disconnect();
+          padGain.disconnect();
+        }
+      };
       osc.start(time);
       osc.stop(time + duration + 0.05);
     }
@@ -353,6 +371,20 @@ export class AmbientSynth {
     filter.connect(gain);
     gain.connect(this.voiceBus);
 
+    let remaining = 2;
+    const cleanup = () => {
+      remaining--;
+      if (remaining <= 0) {
+        osc.disconnect();
+        overtone.disconnect();
+        overtoneGain.disconnect();
+        filter.disconnect();
+        gain.disconnect();
+      }
+    };
+    osc.onended = cleanup;
+    overtone.onended = cleanup;
+
     osc.start(time);
     overtone.start(time);
     osc.stop(time + duration + 0.05);
@@ -375,6 +407,11 @@ export class AmbientSynth {
     src.connect(hp);
     hp.connect(gain);
     gain.connect(this.voiceBus);
+    src.onended = () => {
+      src.disconnect();
+      hp.disconnect();
+      gain.disconnect();
+    };
     src.start(time);
     src.stop(time + 0.08);
   }

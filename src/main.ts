@@ -34,28 +34,32 @@ function bootstrap(): void {
   const audio = new AudioManager();
   const pointer = new PointerField();
 
+  const captureSnapshot = () => {
+    try {
+      const dataUrl = renderer.capturePng();
+      const link = document.createElement('a');
+      link.href = dataUrl;
+      link.download = `aetheria-${Date.now()}.png`;
+      link.click();
+      dock.showToast('Saved PNG artwork');
+    } catch {
+      dock.showToast('Unable to save snapshot');
+    }
+  };
+
+  const toggleFullscreen = () => {
+    if (!document.fullscreenElement) {
+      void document.documentElement.requestFullscreen?.().catch(() => {
+        dock.showToast('Fullscreen unavailable here');
+      });
+    } else {
+      void document.exitFullscreen?.();
+    }
+  };
+
   const dock = new LiquidGlassDock(uiRoot, store, audio, {
-    onCaptureSnapshot: () => {
-      try {
-        const dataUrl = renderer.capturePng();
-        const link = document.createElement('a');
-        link.href = dataUrl;
-        link.download = `aetheria-${Date.now()}.png`;
-        link.click();
-        dock.showToast('Saved PNG artwork');
-      } catch {
-        dock.showToast('Unable to save snapshot');
-      }
-    },
-    onToggleFullscreen: () => {
-      if (!document.fullscreenElement) {
-        void document.documentElement.requestFullscreen?.().catch(() => {
-          dock.showToast('Fullscreen unavailable here');
-        });
-      } else {
-        void document.exitFullscreen?.();
-      }
-    },
+    onCaptureSnapshot: captureSnapshot,
+    onToggleFullscreen: toggleFullscreen,
   });
 
   // Direct Interactive Canvas Play (strictly gated by Touch Play & scoped to canvas)
@@ -91,15 +95,20 @@ function bootstrap(): void {
   canvas.addEventListener('pointercancel', () => pointer.onCancel());
   canvas.addEventListener('lostpointercapture', () => pointer.onCancel());
   window.addEventListener('blur', () => pointer.onCancel());
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) pointer.onCancel();
-  });
 
   // Quiet keyboard shortcuts
   window.addEventListener('keydown', (e) => {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const target = e.target as HTMLElement | null;
-    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
 
     const key = e.key.toLowerCase();
     if (e.code === 'Space') {
@@ -114,26 +123,13 @@ function bootstrap(): void {
     } else if (key === 'm') {
       audio.togglePrimaryPlayback();
       dock.wakeUi();
-    } else if (key === 't') {
-      const bpm = audio.tapBeat();
-      dock.wakeUi();
-      dock.showToast(`Beat synced · ${bpm} BPM`);
     } else if (key === 'h') {
       dock.toggleHidden();
     } else if (key === 'f') {
-      if (!document.fullscreenElement) {
-        void document.documentElement.requestFullscreen?.().catch(() => {});
-      } else {
-        void document.exitFullscreen?.();
-      }
+      toggleFullscreen();
     } else if (key === 's') {
       e.preventDefault();
-      const dataUrl = renderer.capturePng();
-      const link = document.createElement('a');
-      link.href = dataUrl;
-      link.download = `aetheria-${Date.now()}.png`;
-      link.click();
-      dock.showToast('Saved PNG artwork');
+      captureSnapshot();
     } else if (key === 'escape') {
       dock.toggleTray(null);
     }
@@ -141,9 +137,14 @@ function bootstrap(): void {
 
   window.addEventListener('resize', () => renderer.resize());
 
-  // Silky 60-120fps main loop
+  // Silky 60-120fps main loop (pauses completely when tab is hidden to save GPU & battery)
   let lastFrameMs = performance.now();
+  let rafId: number | null = null;
+
   const loop = (nowMs: number) => {
+    rafId = null;
+    if (document.hidden) return;
+
     const dt = Math.min(0.1, Math.max(0.001, (nowMs - lastFrameMs) / 1000));
     lastFrameMs = nowMs;
 
@@ -154,10 +155,39 @@ function bootstrap(): void {
     renderer.render(params, audioFrame, pointerFrame, dt);
     dock.tickVisuals(params.accentHex, audioFrame, nowMs);
 
-    requestAnimationFrame(loop);
+    rafId = requestAnimationFrame(loop);
   };
 
-  requestAnimationFrame(loop);
+  const scheduleLoop = () => {
+    if (rafId === null && !document.hidden) {
+      lastFrameMs = performance.now();
+      renderer.resetFrameTiming();
+      rafId = requestAnimationFrame(loop);
+    }
+  };
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      pointer.onCancel();
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    } else {
+      scheduleLoop();
+    }
+  });
+
+  window.addEventListener('pagehide', () => {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    audio.dispose();
+    renderer.dispose();
+  });
+
+  scheduleLoop();
 }
 
 bootstrap();

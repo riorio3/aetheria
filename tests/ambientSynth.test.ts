@@ -155,4 +155,21 @@ describe('AmbientSynth signal graph stability', () => {
     // Should schedule at most 1 lookahead window (~1-2 steps), never 60 seconds of backlog
     expect(spawnedAfterWake).toBeLessThan(20);
   });
+
+  it('disconnects finished voice gain/filter subgraphs on oscillator onended to prevent long-session node leaks', () => {
+    const { ctx, analyzer, nodes } = createMockAudioContext();
+    const synth = new AmbientSynth(ctx, analyzer);
+    synth.start();
+
+    const oscs = nodes.filter((n) => n.id.startsWith('osc_')) as Array<MockNode & { onended?: () => void }>;
+    expect(oscs.length).toBeGreaterThan(0);
+    // Every scheduled oscillator must attach an onended cleanup handler
+    for (const osc of oscs) {
+      expect(typeof osc.onended).toBe('function');
+      osc.onended?.();
+    }
+    // After voices finish, their oscillators have cleanly disconnected
+    expect(oscs.every((o) => o.targets.length === 0)).toBe(true);
+    synth.dispose();
+  });
 });

@@ -41,6 +41,11 @@ uniform vec2 uVortexPos;
 uniform float uVortexCharge;
 uniform vec4 uRipples[4]; // xy: uv, z: age, w: strength
 
+// Precomputed Laser Lissajous polylines & 16-chunk AABBs (computed once/frame on CPU)
+uniform vec4 uLissPts[80];      // xy: beam1 vertex, zw: beam2 vertex
+uniform vec4 uLissBounds1[16];  // minX, minY, maxX, maxY (padded by halo radius)
+uniform vec4 uLissBounds2[16];  // minX, minY, maxX, maxY (padded by halo radius)
+
 const float PI = 3.14159265359;
 const float TAU = 6.28318530718;
 

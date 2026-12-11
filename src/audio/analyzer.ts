@@ -137,22 +137,6 @@ export class AudioAnalyzer {
     this.surge *= Math.exp(-dt * 3.8);
     this.rawLevel = lively ? 0.35 : 0;
 
-    for (let i = 0; i < SPECTRUM_BARS; i++) {
-      const norm = i / Math.max(1, SPECTRUM_BARS - 1);
-      const bassHill = Math.exp(-Math.pow((norm - 0.14) * 5.2, 2)) * (0.48 + beatPulse * 0.48);
-      const midHill =
-        Math.exp(-Math.pow((norm - 0.50) * 4.5, 2)) *
-        (0.32 + 0.54 * (0.5 + 0.5 * Math.sin(nowMs * 0.0042 + i * 0.72)));
-      const trebleShimmer =
-        Math.exp(-Math.pow((norm - 0.82) * 5.5, 2)) *
-        (0.22 + 0.52 * (0.5 + 0.5 * Math.cos(nowMs * 0.0068 - i * 1.15)));
-      const ripple = 0.5 + 0.5 * Math.sin(nowMs * 0.0055 + i * 0.95);
-      const target = lively
-        ? clamp01(0.14 + bassHill * 0.82 + midHill * 0.78 + trebleShimmer * 0.62 + ripple * 0.14)
-        : clamp01(0.12 + (bassHill * 0.34 + midHill * 0.32 + trebleShimmer * 0.24) * (0.65 + 0.35 * ripple));
-      this.spectrum[i] += (target - this.spectrum[i]) * Math.max(k, 0.35);
-    }
-
     return {
       sub: this.sub,
       mid: this.mid,
@@ -238,7 +222,6 @@ export class AudioAnalyzer {
       this.baseSub *= decay;
       this.baseMid *= decay;
       this.baseHigh *= decay;
-      for (let i = 0; i < SPECTRUM_BARS; i++) this.spectrum[i] *= decay;
       return {
         sub: this.sub,
         mid: this.mid,
@@ -320,24 +303,6 @@ export class AudioAnalyzer {
     this.high += (this.envHigh - this.high) * silk;
     this.surge += (this.envSurge - this.surge) * surgeSilk;
     this.energy = clamp01(this.sub * 0.48 + this.mid * 0.34 + this.high * 0.18);
-
-    // Downsample musical range (35 Hz .. 8500 Hz) into 24 silky Retina spectrum bars
-    const barRise = 1 - Math.exp(-dt * 14.0);
-    const barFall = 1 - Math.exp(-dt * 5.2);
-    const maxUsefulBin = len >= 256 ? highEnd : len;
-    const minUsefulBin = len >= 256 ? subStart : 0;
-    const span = Math.max(1, maxUsefulBin - minUsefulBin);
-    for (let i = 0; i < SPECTRUM_BARS; i++) {
-      const t0 = Math.pow(i / SPECTRUM_BARS, 1.55);
-      const t1 = Math.pow((i + 1) / SPECTRUM_BARS, 1.55);
-      const b0 = Math.min(maxUsefulBin - 1, minUsefulBin + Math.floor(t0 * span));
-      const b1 = Math.max(b0 + 1, Math.min(maxUsefulBin, minUsefulBin + Math.ceil(t1 * span)));
-      let sum = 0;
-      for (let b = b0; b < b1; b++) sum += byteBins[b];
-      const val = clamp01((sum / ((b1 - b0) * 255)) * gain * 1.05);
-      const barRate = val > this.spectrum[i] ? barRise : barFall;
-      this.spectrum[i] += (val - this.spectrum[i]) * barRate;
-    }
 
     const pulse = clamp01(Math.max(this.sub, this.surge * 0.9, this.computeBeatPulse(nowMs) * 0.25));
 

@@ -159,7 +159,8 @@ export class AudioManager {
     this.synth?.stop();
     this.pauseTrack();
     this.stopLiveStream();
-    this.update({ playing: false, message: null });
+    this.lastHearingSignalMs = 0;
+    this.update({ playing: false, hearingAudio: false, message: null });
   }
 
   async selectSource(source: AudioSourceKind): Promise<void> {
@@ -167,16 +168,24 @@ export class AudioManager {
       this.sourceReqId++;
       this.pauseTrack();
       this.stopLiveStream();
-      this.update({ source: 'synth', playing: this.synth?.isPlaying() ?? false, message: null });
+      this.lastHearingSignalMs = 0;
+      this.update({
+        source: 'synth',
+        playing: this.synth?.isPlaying() ?? false,
+        hearingAudio: false,
+        message: null,
+      });
       return;
     }
     if (source === 'file') {
       this.sourceReqId++;
       this.synth?.stop();
       this.stopLiveStream();
+      this.lastHearingSignalMs = 0;
       this.update({
         source: 'file',
         playing: this.audioEl ? !this.audioEl.paused : false,
+        hearingAudio: false,
         message: this.status.trackName ? null : 'Drop any audio file anywhere or choose a track',
       });
       return;
@@ -218,8 +227,10 @@ export class AudioManager {
   }
 
   async setSynthMood(mood: SynthMood): Promise<void> {
+    const reqId = ++this.sourceReqId;
     try {
       await this.ensureContext();
+      if (reqId !== this.sourceReqId) return;
       this.synth?.setMood(mood);
       const synthBpm = this.synth?.getBpm() ?? this.status.bpm;
       this.analyzer.setBpm(synthBpm);
@@ -231,6 +242,7 @@ export class AudioManager {
         await this.toggleSynth();
       }
     } catch {
+      if (reqId !== this.sourceReqId) return;
       this.update({ message: 'Click once more to unlock browser audio' });
     }
   }
@@ -258,6 +270,13 @@ export class AudioManager {
         this.fileSourceNode.connect(this.fileGainNode);
         this.fileGainNode.connect(ctx.destination);
 
+        this.audioEl.addEventListener('loadedmetadata', () => {
+          if (this.audioEl && this.status.source === 'file') {
+            this.update({
+              duration: Number.isFinite(this.audioEl.duration) ? this.audioEl.duration : 0,
+            });
+          }
+        });
         this.audioEl.addEventListener('timeupdate', () => {
           if (this.audioEl && this.status.source === 'file') {
             this.update({
@@ -498,9 +517,12 @@ export class AudioManager {
         });
       });
 
+      this.analyzer.reset();
+      this.lastHearingSignalMs = 0;
       this.update({
         source: 'tab',
         playing: true,
+        hearingAudio: false,
         message: 'Synced live to your browser tab audio',
       });
     } catch {
@@ -598,5 +620,26 @@ export class AudioManager {
       return frame;
     }
     return this.analyzer.tickIdle(dtSeconds, nowMs, false);
+  }
+
+  dispose(): void {
+    this.sourceReqId++;
+    this.synth?.dispose();
+    this.synth = null;
+    this.pauseTrack();
+    this.stopLiveStream();
+    if (this.fileObjectUrl) {
+      URL.revokeObjectURL(this.fileObjectUrl);
+      this.fileObjectUrl = null;
+    }
+    this.fileGainNode?.disconnect();
+    this.fileSourceNode?.disconnect();
+    this.silentSinkNode?.disconnect();
+    this.analyserNode?.disconnect();
+    if (this.ctx) {
+      void this.ctx.close?.().catch(() => {});
+      this.ctx = null;
+    }
+    this.listeners.clear();
   }
 }

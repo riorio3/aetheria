@@ -51,14 +51,20 @@ function createProgram(gl: WebGL2RenderingContext, vertSrc: string, fragSrc: str
   return program;
 }
 
+const LISS_STEPS = 80;
+const LISS_CHUNKS = 16;
+const LISS_CHUNK_SIZE = 5;
+const LISS_AABB_PAD = 0.19;
+const DPR_TIERS = [0.85, 1.0, 1.25, 1.5, 2.0] as const;
+
 export class AetheriaRenderer {
   private canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext;
-  private vao: WebGLVertexArrayObject;
+  private vao!: WebGLVertexArrayObject;
 
-  private worldProgram: WebGLProgram;
-  private compositeProgram: WebGLProgram;
-  private presentProgram: WebGLProgram;
+  private worldProgram!: WebGLProgram;
+  private compositeProgram!: WebGLProgram;
+  private presentProgram!: WebGLProgram;
 
   private currentTarget: RenderTarget | null = null;
   private trailTargets: [RenderTarget | null, RenderTarget | null] = [null, null];
@@ -70,19 +76,29 @@ export class AetheriaRenderer {
   private uPresentTex: WebGLUniformLocation | null = null;
   private uPresentPrism: WebGLUniformLocation | null = null;
 
-  // Dynamic DPR & smooth monotonic time / audio-phase accumulation
+  // Dynamic DPR (bidirectional with hysteresis) & smooth monotonic time / audio-phase accumulation
   private supportsHalfFloat = false;
-  private dprCap = 2.0;
+  private contextLost = false;
+  private dprTierIndex = DPR_TIERS.length - 1;
   private width = 1;
   private height = 1;
   private visualTime = 0;
   private audioPhase = 0;
+  private lastPrismAmount = 0;
   private fpsAvg = 60;
   private lowFpsAccumSec = 0;
+  private highFpsAccumSec = 0;
+  private upscaleCooldownSec = 0;
 
   // Reusable flat typed arrays for uniform uploads (zero GC churn per frame)
   private paletteBuf = new Float32Array(15);
   private rippleBuf = new Float32Array(16);
+  private lissPtsBuf = new Float32Array(LISS_STEPS * 4);
+  private lissBounds1Buf = new Float32Array(LISS_CHUNKS * 4);
+  private lissBounds2Buf = new Float32Array(LISS_CHUNKS * 4);
+
+  private onContextLostBound: (e: Event) => void;
+  private onContextRestoredBound: () => void;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -92,18 +108,41 @@ export class AetheriaRenderer {
       depth: false,
       stencil: false,
       powerPreference: 'high-performance',
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
     });
     if (!gl) {
       throw new WebGLUnsupportedError();
     }
     this.gl = gl;
 
+    this.initPipeline();
+
+    this.onContextLostBound = (e: Event) => {
+      e.preventDefault();
+      this.contextLost = true;
+      this.currentTarget = null;
+      this.trailTargets = [null, null];
+    };
+    this.onContextRestoredBound = () => {
+      this.contextLost = false;
+      this.initPipeline();
+      this.resize(true);
+    };
+    this.canvas.addEventListener('webglcontextlost', this.onContextLostBound);
+    this.canvas.addEventListener('webglcontextrestored', this.onContextRestoredBound);
+
+    this.resize(true);
+  }
+
+  private initPipeline(): void {
+    const gl = this.gl;
     const vao = gl.createVertexArray();
     if (!vao) throw new Error('Unable to create VAO');
     this.vao = vao;
     // Enable HDR half-float FBOs when supported so bright highlights never clip before ACES
-    this.supportsHalfFloat = Boolean(gl.getExtension('EXT_color_buffer_float'));
+    this.supportsHalfFloat = Boolean(
+      gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float')
+    );
 
     this.worldProgram = createProgram(gl, FULLSCREEN_VERT_SHADER, WORLD_FRAG_SHADER);
     this.compositeProgram = createProgram(gl, FULLSCREEN_VERT_SHADER, COMPOSITE_FRAG_SHADER);
@@ -126,6 +165,9 @@ export class AetheriaRenderer {
       'uVortexPos',
       'uVortexCharge',
       'uRipples',
+      'uLissPts',
+      'uLissBounds1',
+      'uLissBounds2',
     ];
     for (const name of worldNames) {
       this.uWorld[name] = gl.getUniformLocation(this.worldProgram, name);
@@ -138,7 +180,6 @@ export class AetheriaRenderer {
 
     this.uPresentTex = gl.getUniformLocation(this.presentProgram, 'uTexture');
     this.uPresentPrism = gl.getUniformLocation(this.presentProgram, 'uPrism');
-    this.resize();
   }
 
   private createRenderTarget(w: number, h: number): RenderTarget {
@@ -182,14 +223,16 @@ export class AetheriaRenderer {
     this.gl.deleteTexture(target.tex);
   }
 
-  resize(): void {
-    const dpr = Math.min(window.devicePixelRatio || 1, this.dprCap);
+  resize(force = false): void {
+    if (this.contextLost) return;
+    const dprCap = DPR_TIERS[this.dprTierIndex];
+    const dpr = Math.min(window.devicePixelRatio || 1, dprCap);
     const cssW = Math.max(1, this.canvas.clientWidth || window.innerWidth);
     const cssH = Math.max(1, this.canvas.clientHeight || window.innerHeight);
     const w = Math.max(2, Math.floor(cssW * dpr));
     const h = Math.max(2, Math.floor(cssH * dpr));
 
-    if (w === this.width && h === this.height && this.currentTarget) return;
+    if (!force && w === this.width && h === this.height && this.currentTarget) return;
 
     this.width = w;
     this.height = h;
@@ -205,12 +248,98 @@ export class AetheriaRenderer {
     this.trailIndex = 0;
   }
 
+  resetFrameTiming(): void {
+    this.lowFpsAccumSec = 0;
+    this.highFpsAccumSec = 0;
+  }
+
   getFps(): number {
     return Math.round(this.fpsAvg);
   }
 
+  private presentTargetToScreen(target: RenderTarget, prismAmount: number): void {
+    const gl = this.gl;
+    gl.bindVertexArray(this.vao);
+    gl.viewport(0, 0, this.width, this.height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.useProgram(this.presentProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, target.tex);
+    gl.uniform1i(this.uPresentTex, 0);
+    gl.uniform1f(this.uPresentPrism, prismAmount);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
   capturePng(): string {
+    // Re-present the latest frame synchronously right before reading back so preserveDrawingBuffer can stay false
+    const latest = this.trailTargets[this.trailIndex];
+    if (!this.contextLost && latest) {
+      this.presentTargetToScreen(latest, this.lastPrismAmount);
+    }
     return this.canvas.toDataURL('image/png');
+  }
+
+  private updateLissajousBuffers(t: number, detail: number, sub: number, mid: number): void {
+    const tau = Math.PI * 2;
+    const freqX = 2 + Math.floor(detail * 3);
+    const freqY = freqX + 1 + Math.floor(0.5 + 0.5 * Math.sin(t * 0.19));
+    const r1 = 0.78 + 0.09 * sub;
+    const r2 = 0.64 + 0.08 * mid;
+    const wobbleAmp = 0.12 * (0.4 + mid * 0.8);
+    const pts = this.lissPtsBuf;
+
+    for (let i = 0; i < LISS_STEPS; i++) {
+      const s = (i / LISS_STEPS) * tau;
+      const wobble = wobbleAmp * Math.sin(s * 3 + t * 0.85);
+      const o = i * 4;
+      pts[o] = Math.sin(freqX * s + t * 0.72 + wobble) * r1;
+      pts[o + 1] = Math.sin(freqY * s - t * 0.48) * r1;
+      pts[o + 2] = Math.cos((freqX + 1) * s - t * 0.55) * r2;
+      pts[o + 3] = Math.sin((freqY + 1) * s + t * 0.62 - wobble) * r2;
+    }
+
+    const b1 = this.lissBounds1Buf;
+    const b2 = this.lissBounds2Buf;
+    for (let c = 0; c < LISS_CHUNKS; c++) {
+      const base = c * LISS_CHUNK_SIZE;
+      let minX1 = 1e9;
+      let minY1 = 1e9;
+      let maxX1 = -1e9;
+      let maxY1 = -1e9;
+      let minX2 = 1e9;
+      let minY2 = 1e9;
+      let maxX2 = -1e9;
+      let maxY2 = -1e9;
+
+      // Include both endpoints of all LISS_CHUNK_SIZE segments in this chunk
+      for (let j = 0; j <= LISS_CHUNK_SIZE; j++) {
+        const idx = (base + j) % LISS_STEPS;
+        const o = idx * 4;
+        const x1 = pts[o];
+        const y1 = pts[o + 1];
+        const x2 = pts[o + 2];
+        const y2 = pts[o + 3];
+        if (x1 < minX1) minX1 = x1;
+        if (y1 < minY1) minY1 = y1;
+        if (x1 > maxX1) maxX1 = x1;
+        if (y1 > maxY1) maxY1 = y1;
+        if (x2 < minX2) minX2 = x2;
+        if (y2 < minY2) minY2 = y2;
+        if (x2 > maxX2) maxX2 = x2;
+        if (y2 > maxY2) maxY2 = y2;
+      }
+
+      const bo = c * 4;
+      b1[bo] = minX1 - LISS_AABB_PAD;
+      b1[bo + 1] = minY1 - LISS_AABB_PAD;
+      b1[bo + 2] = maxX1 + LISS_AABB_PAD;
+      b1[bo + 3] = maxY1 + LISS_AABB_PAD;
+
+      b2[bo] = minX2 - LISS_AABB_PAD;
+      b2[bo + 1] = minY2 - LISS_AABB_PAD;
+      b2[bo + 2] = maxX2 + LISS_AABB_PAD;
+      b2[bo + 3] = maxY2 + LISS_AABB_PAD;
+    }
   }
 
   render(
@@ -219,24 +348,48 @@ export class AetheriaRenderer {
     pointer: PointerUniforms,
     dtSeconds: number
   ): void {
+    if (this.contextLost) return;
+
     const dt = Math.min(Math.max(dtSeconds, 0.001), 0.1);
     const instFps = 1 / dt;
     this.fpsAvg += (instFps - this.fpsAvg) * 0.08;
 
-    // Gentle automatic DPR scaling if sustained FPS < 45
-    if (this.fpsAvg < 44 && this.dprCap > 1.0) {
+    // Bidirectional adaptive DPR with hysteresis: drops smoothly under heavy GPU load,
+    // and gently restores Retina crispness once FPS stays locked above 56!
+    if (this.upscaleCooldownSec > 0) {
+      this.upscaleCooldownSec = Math.max(0, this.upscaleCooldownSec - dt);
+    }
+
+    if (this.fpsAvg < 42 && this.dprTierIndex > 0) {
       this.lowFpsAccumSec += dt;
-      if (this.lowFpsAccumSec > 2.5) {
-        this.dprCap = this.dprCap > 1.35 ? 1.25 : 1.0;
+      this.highFpsAccumSec = 0;
+      if (this.lowFpsAccumSec > 1.8) {
+        this.dprTierIndex--;
         this.lowFpsAccumSec = 0;
+        this.upscaleCooldownSec = 12.0;
+        this.resize();
+      }
+    } else if (
+      this.fpsAvg > 56 &&
+      this.dprTierIndex < DPR_TIERS.length - 1 &&
+      this.upscaleCooldownSec <= 0 &&
+      (window.devicePixelRatio || 1) > DPR_TIERS[this.dprTierIndex]
+    ) {
+      this.highFpsAccumSec += dt;
+      this.lowFpsAccumSec = 0;
+      if (this.highFpsAccumSec > 5.0) {
+        this.dprTierIndex++;
+        this.highFpsAccumSec = 0;
         this.resize();
       }
     } else {
       this.lowFpsAccumSec = Math.max(0, this.lowFpsAccumSec - dt * 0.5);
+      this.highFpsAccumSec = Math.max(0, this.highFpsAccumSec - dt * 0.5);
     }
 
     if (!this.currentTarget || !this.trailTargets[0] || !this.trailTargets[1]) {
-      this.resize();
+      this.resize(true);
+      if (!this.currentTarget || !this.trailTargets[0] || !this.trailTargets[1]) return;
     }
 
     // Smooth monotonic velocity integration: music fluidly glides flow & color forward with zero jitter!
@@ -268,8 +421,21 @@ export class AetheriaRenderer {
     }
 
     // PASS 1: Render live dual-world optical fusion into currentTarget
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.currentTarget!.fbo);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.currentTarget.fbo);
     gl.useProgram(this.worldProgram);
+
+    // Only precompute & upload Laser Lissajous polylines when World 8 is actively rendered
+    const usesLissajousA = params.worldAIndex === 8;
+    const usesLissajousB = params.blend > 0.004 && params.worldAIndex !== params.worldBIndex && params.worldBIndex === 8;
+    if (usesLissajousA || usesLissajousB) {
+      const detail = Math.min(1, Math.max(0, params.feelX + audio.mid * 0.14));
+      const lissTime = usesLissajousA ? this.visualTime : this.visualTime * 1.02 + 5.3;
+      this.updateLissajousBuffers(lissTime, detail, audio.sub, audio.mid);
+      gl.uniform4fv(this.uWorld.uLissPts, this.lissPtsBuf);
+      gl.uniform4fv(this.uWorld.uLissBounds1, this.lissBounds1Buf);
+      gl.uniform4fv(this.uWorld.uLissBounds2, this.lissBounds2Buf);
+    }
+
     gl.uniform2f(this.uWorld.uResolution, this.width, this.height);
     gl.uniform1f(this.uWorld.uTime, this.visualTime);
     gl.uniform1i(this.uWorld.uWorldA, params.worldAIndex);
@@ -295,7 +461,7 @@ export class AetheriaRenderer {
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // PASS 2: Liquid feedback trails + chromatic prism bloom + ACES tone map -> nextTrail
+    // PASS 2: Liquid feedback trails -> nextTrail
     const prevTrail = this.trailTargets[this.trailIndex]!;
     const nextTrail = this.trailTargets[1 - this.trailIndex]!;
 
@@ -303,7 +469,7 @@ export class AetheriaRenderer {
     gl.useProgram(this.compositeProgram);
 
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.currentTarget!.tex);
+    gl.bindTexture(gl.TEXTURE_2D, this.currentTarget.tex);
     gl.uniform1i(this.uComp.uCurrent, 0);
 
     gl.activeTexture(gl.TEXTURE1);
@@ -316,31 +482,31 @@ export class AetheriaRenderer {
       pointer.vortexCharge * 0.45 +
       audio.sub * 0.28 +
       params.lensWeights[2] * 0.55;
+    this.lastPrismAmount = prismAmount;
     gl.uniform1f(this.uComp.uTrail, trailAmount);
     gl.uniform1f(this.uComp.uPulse, audio.pulse * (0.45 + params.feelX * 0.45) + audio.surge * 0.35);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     // PASS 3: Single-pass ACES filmic tone map + chromatic prism + vignette -> screen
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.useProgram(this.presentProgram);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, nextTrail.tex);
-    gl.uniform1i(this.uPresentTex, 0);
-    gl.uniform1f(this.uPresentPrism, prismAmount);
-
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    this.presentTargetToScreen(nextTrail, prismAmount);
 
     this.trailIndex = 1 - this.trailIndex;
   }
 
   dispose(): void {
+    this.canvas.removeEventListener('webglcontextlost', this.onContextLostBound);
+    this.canvas.removeEventListener('webglcontextrestored', this.onContextRestoredBound);
     this.destroyTarget(this.currentTarget);
     this.destroyTarget(this.trailTargets[0]);
     this.destroyTarget(this.trailTargets[1]);
-    this.gl.deleteProgram(this.worldProgram);
-    this.gl.deleteProgram(this.compositeProgram);
-    this.gl.deleteProgram(this.presentProgram);
-    this.gl.deleteVertexArray(this.vao);
+    this.currentTarget = null;
+    this.trailTargets = [null, null];
+    if (!this.contextLost) {
+      this.gl.deleteProgram(this.worldProgram);
+      this.gl.deleteProgram(this.compositeProgram);
+      this.gl.deleteProgram(this.presentProgram);
+      this.gl.deleteVertexArray(this.vao);
+    }
   }
 }

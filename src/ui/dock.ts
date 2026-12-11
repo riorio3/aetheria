@@ -75,9 +75,18 @@ export class LiquidGlassDock {
   private trackDurEl: HTMLElement | null = null;
   private lastSoundStructureKey = '';
 
-  // Memoized visual sync values to avoid redundant root CSS recalcs every rAF frame
+  // Memoized visual sync values to avoid redundant root CSS recalcs & DOM writes every rAF frame
   private lastAccentHex = '';
+  private lastAccentR = -999;
+  private lastAccentG = -999;
+  private lastAccentB = -999;
   private lastBrandReadout = '';
+  private lastBlendStr = '';
+  private lastSlotAName = '';
+  private lastSlotBName = '';
+  private lastFeelXStr = '';
+  private lastFeelYStr = '';
+  private lastIdleState = false;
 
   private fullscreenSupported =
     typeof document !== 'undefined' && Boolean(document.documentElement.requestFullscreen);
@@ -359,6 +368,11 @@ export class LiquidGlassDock {
     this.trackCurrEl = null;
     this.trackDurEl = null;
     this.lastSoundStructureKey = '';
+    this.lastBlendStr = '';
+    this.lastSlotAName = '';
+    this.lastSlotBName = '';
+    this.lastFeelXStr = '';
+    this.lastFeelYStr = '';
   }
 
   private renderTrayContent(): void {
@@ -1034,12 +1048,25 @@ export class LiquidGlassDock {
   }
 
   tickVisuals(accentHex: string, audio: AudioFrame, nowMs: number): void {
-    // 1. Live mood tint synced smoothly to Liquid Glass ambient rim light (memoized to avoid style thrash)
-    if (accentHex !== this.lastAccentHex) {
-      this.lastAccentHex = accentHex;
-      document.documentElement.style.setProperty('--mood-accent', accentHex);
-      document.documentElement.style.setProperty('--mood-glow', `${accentHex}3d`);
-      document.documentElement.style.setProperty('--mood-glow-strong', `${accentHex}80`);
+    // 1. Live mood tint synced smoothly to Liquid Glass ambient rim light.
+    // Quantize channel delta (>= 4) so 1-bit auto-hue micro-drift never triggers 60Hz :root backdrop-filter re-blurs!
+    if (accentHex !== this.lastAccentHex && accentHex.length === 7) {
+      const r = parseInt(accentHex.slice(1, 3), 16);
+      const g = parseInt(accentHex.slice(3, 5), 16);
+      const b = parseInt(accentHex.slice(5, 7), 16);
+      if (
+        Math.abs(r - this.lastAccentR) >= 4 ||
+        Math.abs(g - this.lastAccentG) >= 4 ||
+        Math.abs(b - this.lastAccentB) >= 4
+      ) {
+        this.lastAccentHex = accentHex;
+        this.lastAccentR = r;
+        this.lastAccentG = g;
+        this.lastAccentB = b;
+        document.documentElement.style.setProperty('--mood-accent', accentHex);
+        document.documentElement.style.setProperty('--mood-glow', `${accentHex}3d`);
+        document.documentElement.style.setProperty('--mood-glow-strong', `${accentHex}80`);
+      }
     }
 
     // 2. Living sound halo ring on the dock icon (clears inline styles cleanly when stopped)
@@ -1052,7 +1079,7 @@ export class LiquidGlassDock {
       this.soundHaloEl.style.transform = '';
     }
 
-    // 3. Smoothly reflect Auto-Evolve drift in open Worlds or Feel trays without stealing focus
+    // 3. Smoothly reflect Auto-Evolve drift in open Worlds or Feel trays without redundant DOM writes
     const state = this.store.getState();
     const readout = this.formatBrandReadout(state);
     if (readout !== this.lastBrandReadout) {
@@ -1061,15 +1088,35 @@ export class LiquidGlassDock {
     }
 
     if (this.activeTray === 'worlds' && this.blendSliderEl && document.activeElement !== this.blendSliderEl) {
-      this.blendSliderEl.value = state.blend.toFixed(3);
-      this.updateBlendReadout(state.blend);
-      if (this.slotANameEl) this.slotANameEl.textContent = getWorldById(state.worldA).name;
-      if (this.slotBNameEl) this.slotBNameEl.textContent = getWorldById(state.worldB).name;
+      const blendStr = state.blend.toFixed(3);
+      if (blendStr !== this.lastBlendStr) {
+        this.lastBlendStr = blendStr;
+        this.blendSliderEl.value = blendStr;
+        this.updateBlendReadout(state.blend);
+      }
+      const nameA = getWorldById(state.worldA).name;
+      if (this.slotANameEl && nameA !== this.lastSlotAName) {
+        this.lastSlotAName = nameA;
+        this.slotANameEl.textContent = nameA;
+      }
+      const nameB = getWorldById(state.worldB).name;
+      if (this.slotBNameEl && nameB !== this.lastSlotBName) {
+        this.lastSlotBName = nameB;
+        this.slotBNameEl.textContent = nameB;
+      }
     }
 
     if (this.activeTray === 'feel' && this.feelPadEl && !this.feelDragging) {
-      this.feelPadEl.style.setProperty('--pad-x', `${(state.feelX * 100).toFixed(1)}%`);
-      this.feelPadEl.style.setProperty('--pad-y', `${((1 - state.feelY) * 100).toFixed(1)}%`);
+      const xStr = `${(state.feelX * 100).toFixed(1)}%`;
+      const yStr = `${((1 - state.feelY) * 100).toFixed(1)}%`;
+      if (xStr !== this.lastFeelXStr) {
+        this.lastFeelXStr = xStr;
+        this.feelPadEl.style.setProperty('--pad-x', xStr);
+      }
+      if (yStr !== this.lastFeelYStr) {
+        this.lastFeelYStr = yStr;
+        this.feelPadEl.style.setProperty('--pad-y', yStr);
+      }
     }
 
     // 4. Auto-fade dock into a tiny breathing glass droplet after graceful stillness
@@ -1080,6 +1127,9 @@ export class LiquidGlassDock {
       this.activeTray === null &&
       !this.hoveringUi &&
       nowMs - referenceMs > timeoutMs;
-    this.root.classList.toggle('ui-idle', shouldIdle);
+    if (shouldIdle !== this.lastIdleState) {
+      this.lastIdleState = shouldIdle;
+      this.root.classList.toggle('ui-idle', shouldIdle);
+    }
   }
 }

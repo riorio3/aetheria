@@ -107,6 +107,9 @@ describe('AudioManager room-mic pipeline', () => {
       createMediaStreamSource() {
         return makeNode('streamSource');
       }
+      async close() {
+        this.state = 'closed';
+      }
     }
 
     window.AudioContext = MockAudioContext as unknown as typeof AudioContext;
@@ -161,5 +164,12 @@ describe('AudioManager room-mic pipeline', () => {
 
     // 5. Status reports the real active microphone label
     expect(mgr.getStatus().activeMicLabel).toBe('MacBook Pro Microphone');
+
+    // 6. Switching away from Mic cleanly resets hearingAudio and stops mic tracks
+    await mgr.selectSource('synth');
+    expect(mgr.getStatus().hearingAudio).toBe(false);
+    expect(fakeTrack.stop).toHaveBeenCalled();
+
+    mgr.dispose();
   });
 });
